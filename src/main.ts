@@ -22,6 +22,9 @@ let recursiveFiles: BrowserFile[] = [];
 let visibleFiles: BrowserFile[] = [];
 let listScrollFrame = 0;
 let selected: BrowserFile | undefined;
+let selectedPaths = new Set<string>();
+let selectionAnchorPath: string | undefined;
+let pendingBatchFiles: BrowserFile[] = [];
 let view = 'All';
 let favoriteOnly = false;
 let favorites = new Set<string>();
@@ -45,18 +48,69 @@ function normalizeFileColors(): void {
 normalizeFileColors();
 localStorage.removeItem('com.mathieu.luna-sound-browser.tags.v1');
 localStorage.removeItem('com.mathieu.luna-sound-browser.tag-definitions.v1');
-let settings = { autoplay: false, loop: false, syncSessionTempo: false, previewPath: false, accent: '#e5b747', background: 'default', interfaceZoom: 1, ignoreTypes: '', ignoreFolders: '', showEmpty: true, previewVolume: .8, stopPreviewOnAdd: true, doubleClickImport: true, singleExpand: false, includeSubfolders: false, similarCurrentFolderOnly: false, placesSize: 0, previewSize: 0 };
+const defaultSettings = { autoplay: false, loop: false, syncSessionTempo: false, previewPath: false, accent: '#e5b747', background: 'default', interfaceZoom: 1, ignoreTypes: '', ignoreFolders: '', showEmpty: true, previewVolume: .8, stopPreviewOnAdd: true, doubleClickImport: true, singleExpand: false, includeSubfolders: false, similarCurrentFolderOnly: false, placesSize: 0, previewSize: 0 };
+type BrowserSettings = typeof defaultSettings;
+function normalizeSettings(value: unknown): BrowserSettings {
+  const saved = value && typeof value === 'object' ? value as Record<string, unknown> : {};
+  const result = { ...defaultSettings };
+  for (const [key, fallback] of Object.entries(defaultSettings)) {
+    const entry = saved[key];
+    if (typeof entry === typeof fallback && (typeof entry !== 'number' || Number.isFinite(entry))) {
+      Object.assign(result, { [key]: entry });
+    }
+  }
+  if (typeof saved.showEmpty !== 'boolean' && typeof saved.hideEmpty === 'boolean') result.showEmpty = !saved.hideEmpty;
+  if (!LUNA_PALETTE.includes(result.accent)) result.accent = LUNA_PALETTE[0];
+  if (!['default', 'light', 'dark'].includes(result.background)) result.background = 'default';
+  result.interfaceZoom = Math.max(.8, Math.min(1.2, result.interfaceZoom));
+  result.previewVolume = Math.max(0, Math.min(1, result.previewVolume));
+  return result;
+}
+let settings = { ...defaultSettings };
+let hasLegacySettings = false;
 try {
-  const saved = JSON.parse(localStorage.getItem(SETTINGS_KEY) ?? '{}') as Record<string, unknown>;
-  if (typeof saved.showEmpty !== 'boolean' && typeof saved.hideEmpty === 'boolean') saved.showEmpty = !saved.hideEmpty;
-  delete saved.hideEmpty; delete saved.hidePresetCategories; delete saved.tagTiles;
-  for (const obsolete of ['fullPaths','placesMode','folderRecursive','pluginIcons','resultsSize','foldersSearch','indexFolder','textSize','userPresetsOnly','temporaryPreview','dontShowPreviewConfirm','categoryTiles','showPresetCategories','showNonUadPlugins','previewWithTrackPlugins']) delete saved[obsolete];
-  settings = { ...settings, ...(saved as Partial<typeof settings>) };
-  if (!LUNA_PALETTE.includes(settings.accent)) settings.accent = LUNA_PALETTE[0];
-  if (!['default', 'light', 'dark'].includes(settings.background)) settings.background = 'default';
-  settings.interfaceZoom = Math.max(.8, Math.min(1.2, Number(settings.interfaceZoom) || 1));
-  localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
-} catch { /* Ignore damaged settings. */ }
+  const saved = localStorage.getItem(SETTINGS_KEY);
+  if (saved) {
+    settings = normalizeSettings(JSON.parse(saved));
+    hasLegacySettings = true;
+  }
+} catch { /* Ignore damaged or unavailable web storage. */ }
+
+let preferences: Luna.GlobalStorageContext | undefined;
+let settingsRevision = 0;
+let settingsWrites = Promise.resolve();
+function cacheSettings(): void {
+  try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); }
+  catch { /* LUNA storage is the durable copy. */ }
+}
+function persistSettings(): void {
+  cacheSettings();
+  const revision = ++settingsRevision;
+  const store = preferences;
+  if (!store) return;
+  settingsWrites = settingsWrites.then(async () => {
+    if (revision === settingsRevision) await store.set('settings', { ...settings });
+  }).catch((error) => say(`Could not save File Browser settings in LUNA: ${String((error as Error).message ?? error)}`, true));
+}
+async function loadSettings(): Promise<void> {
+  const initialSettings = { ...settings };
+  const initialRevision = settingsRevision;
+  try {
+    const store = luna.storage.context('com.fourdogslong.file_browser');
+    const saved = await store.get('settings');
+    const changedDuringLoad = settingsRevision !== initialRevision;
+    if (saved != null) {
+      const changes = Object.fromEntries(Object.entries(settings).filter(([key, value]) => initialSettings[key as keyof BrowserSettings] !== value));
+      settings = normalizeSettings({ ...normalizeSettings(saved), ...changes });
+      applySettingsToControls();
+      cacheSettings();
+    }
+    preferences = store;
+    if (changedDuringLoad || (saved == null && hasLegacySettings)) persistSettings();
+  } catch (error) {
+    say(`Could not load File Browser settings from LUNA: ${String((error as Error).message ?? error)}`, true);
+  }
+}
 try { favorites = new Set<string>(JSON.parse(localStorage.getItem(FAV_KEY) ?? '[]') as string[]); } catch { /* Ignore a damaged local favorites record. */ }
 let midiPreviewClip: Luna.Clip | undefined;
 let midiPreviewEnabled = false;
@@ -312,9 +366,11 @@ async function loadFolder(path: string, enter = true, expandFolder = true): Prom
     }
     folderHasContent.set(path, entries.some((entry) => !entry.isDirectory && !ignoredTypes.has(entry.name.split('.').pop()?.toLowerCase() ?? '') && (AUDIO_EXT.test(entry.name) || /\.(mid|midi)$/i.test(entry.name))) || entries.some((entry) => entry.isDirectory && !isIgnoredFolder(entry.name)));
     
+    if (currentFolder !== path) { selectedPaths.clear(); selectionAnchorPath = undefined; }
     currentFolder = path;
     loadedFolder = path;
     selected = selectedBeforeLoad ?? restartSimilar;
+    if (selected) { selectedPaths = new Set([selected.path]); selectionAnchorPath = selected.path; }
     $('resultcount').textContent = `${files.length} sounds · ${basename(path)}`;
     renderList(); renderFolders(); updateCounts();
     if (!selected) void renderSound();
@@ -470,6 +526,42 @@ function renderList(): void {
   renderListWindow(root.scrollTop);
   updateFilterButtonIndicator();
 }
+function batchSelectedFiles(): BrowserFile[] {
+  return visibleFiles.filter((file) => selectedPaths.has(file.path) && !file.isDirectory && (kindOf(file) === 'Audio' || kindOf(file) === 'MIDI'));
+}
+function refreshImportActions(): void {
+  const root = document.querySelector<HTMLElement>('#sounddetail .file-actions');
+  if (!root || !selected) return;
+  const batch = batchSelectedFiles();
+  if (batch.length > 1) {
+    root.innerHTML = `<button type="button" class="primary multi-import-trigger" id="multiimport">＋ Add ${batch.length} files…</button>`;
+    $('multiimport').onclick = () => openBatchImportDialog(batch);
+  } else {
+    root.innerHTML = '<button class="primary" id="import">＋ Add to selected track</button><button id="newtrackimport">＋ Add to new track</button>';
+    $('import').onclick = () => void importSound(selected!);
+    $('newtrackimport').onclick = () => void importToNewTrack(selected!);
+  }
+}
+function selectFileRow(file: BrowserFile, event: MouseEvent): void {
+  const listIndex = visibleFiles.findIndex((entry) => entry.path === file.path);
+  if (event.shiftKey && selectionAnchorPath) {
+    const anchorIndex = visibleFiles.findIndex((entry) => entry.path === selectionAnchorPath);
+    if (anchorIndex >= 0 && listIndex >= 0) {
+      selectedPaths = new Set(visibleFiles.slice(Math.min(anchorIndex, listIndex), Math.max(anchorIndex, listIndex) + 1).filter((entry) => !entry.isDirectory && (kindOf(entry) === 'Audio' || kindOf(entry) === 'MIDI')).map((entry) => entry.path));
+    } else selectedPaths = new Set([file.path]);
+  } else if (event.metaKey || event.ctrlKey) {
+    if (selectedPaths.has(file.path)) selectedPaths.delete(file.path); else selectedPaths.add(file.path);
+    selectionAnchorPath = file.path;
+  } else {
+    selectedPaths = new Set([file.path]);
+    selectionAnchorPath = file.path;
+  }
+  selected = file;
+  if (midiPreviewEnabled && midiPreviewPath !== file.path) void stopMidiPreview();
+  renderList();
+  $('list').querySelector<HTMLElement>('.soundfile-row.selected')?.focus({ preventScroll: true });
+  void renderSound().then(() => { if (kindOf(file) === 'MIDI' && settings.autoplay) return previewMidiFile(file); });
+}
 function toggleFavorite(file: BrowserFile): void {
   if (favorites.has(file.path)) favorites.delete(file.path); else favorites.add(file.path);
   persistBrowserState(); updateCounts(); refreshAudioMetadataIndex();
@@ -501,11 +593,21 @@ function renderListWindow(priorScroll = $('list').scrollTop): void {
   if (start) { const spacer = document.createElement('div'); spacer.style.height = `${start * rowHeight}px`; content.append(spacer); }
   for (const file of visible.slice(start, start + count)) {
     const row = document.createElement('div');
-    row.className = `soundfile-row${selected?.path === file.path ? ' selected' : ''}`;
+    row.className = `soundfile-row${selected?.path === file.path ? ' selected' : ''}${selectedPaths.has(file.path) ? ' batch-selected' : ''}`;
     row.dataset.path = file.path; row.tabIndex = 0; row.setAttribute('role', 'option');
+    row.setAttribute('aria-selected', String(selectedPaths.has(file.path)));
+    row.draggable = !file.isDirectory;
+    row.title = file.isDirectory ? file.name : `${file.name} · Command/Ctrl-click to add or remove; Shift-click to select a range; drag to the timeline`;
     const assignedColor = fileColors[file.path];
     row.innerHTML = `<span class="fileicon">${rowIcon(file)}</span><span class="filename" title="${esc(file.path)}">${esc(file.name)}</span><span class="colorbadge"${assignedColor ? ` title="File color ${esc(assignedColor)}" style="--file-color:${esc(assignedColor)}"` : ' style="visibility:hidden"'} aria-hidden="true"></span><button class="star${favorites.has(file.path) ? ' on' : ''}" title="Favorite" aria-label="Favorite">${favorites.has(file.path) ? '★' : '☆'}</button>`;
-    row.onclick = () => { row.focus({ preventScroll: true }); if (file.isDirectory) { if (midiPreviewEnabled || midiPreviewClip) void stopMidiPreview(); currentFolder = file.path; void loadFolder(file.path, false); } else { void (async () => { if (midiPreviewEnabled && midiPreviewPath !== file.path) await stopMidiPreview(); selected = file; renderList(); $('list').querySelector<HTMLElement>('.soundfile-row.selected')?.focus({ preventScroll: true }); await renderSound(); if (kindOf(file) === 'MIDI' && settings.autoplay) await previewMidiFile(file); })(); } };
+    row.onclick = (event) => { row.focus({ preventScroll: true }); if (file.isDirectory) { if (midiPreviewEnabled || midiPreviewClip) void stopMidiPreview(); currentFolder = file.path; void loadFolder(file.path, false); } else selectFileRow(file, event); };
+    row.ondragstart = (event) => {
+      if (file.isDirectory) { event.preventDefault(); return; }
+      try {
+        const batch = selectedPaths.has(file.path) ? batchSelectedFiles() : [file];
+        Luna.startSourceDrag(event, { path: batch.map((entry) => entry.path) });
+      } catch (error) { event.preventDefault(); say(`Could not start LUNA file drag: ${String((error as Error).message ?? error)}`, true); }
+    };
     row.ondblclick = () => {
       if (file.isDirectory) { currentFolder = file.path; void loadFolder(file.path, false); }
       else if (settings.doubleClickImport && (kindOf(file) === 'Audio' || kindOf(file) === 'MIDI')) {
@@ -545,8 +647,12 @@ async function renderSound(forcePlay = false): Promise<void> {
   const file = selected;
   if (file.path !== similarReferencePath && !similarMatches.some(({ file: match }) => match.path === file.path)) similarMatches = [];
   const audioFile = kindOf(file) === 'Audio';
+  const selectedBatch = batchSelectedFiles();
+  const importActions = selectedBatch.length > 1
+    ? `<button type="button" class="primary multi-import-trigger" id="multiimport">＋ Add ${selectedBatch.length} files…</button>`
+    : '<button class="primary" id="import">＋ Add to selected track</button><button id="newtrackimport">＋ Add to new track</button>';
   const generation = ++waveformGeneration;
-  root.innerHTML = `<div class="previewcard"><div class="previewtop"><div class="eyebrow">${kindOf(file)} · ${esc(basename(currentFolder))}</div>${audioFile ? '<div class="fileinfo"><span title="Sample rate">⌁ <b id="info-rate">—</b></span><span title="Bit depth">▤ <b id="info-bits">—</b></span><span title="Channels">◖◗ <b id="info-channels">—</b></span><span title="Length">◷ <b id="info-length">—</b></span></div>' : ''}</div><div class="assetname" title="${esc(file.name)}">${esc(file.name)}</div><div class="path" title="${esc(file.path)}" ${settings.previewPath ? '' : 'hidden'}>${settings.previewPath ? esc(previewFolderPath(file.path)) : ''}</div>${audioFile ? `<div class="wave-wrap"><canvas class="wave" id="wavecanvas" aria-label="Waveform preview"></canvas><span class="wave-cursor" id="wavecursor" hidden></span></div>` : ''}<div class="file-mark-row"><div class="file-color-row" id="file-colors" role="group" aria-label="File color">${LUNA_PALETTE.map((color) => `<button type="button" class="file-color${fileColors[file.path] === color ? ' selected' : ''}" data-color="${color}" style="--file-swatch:${color}" title="${color}" aria-label="${fileColors[file.path] === color ? 'Clear' : 'Set'} file color ${color}" aria-pressed="${fileColors[file.path] === color}"></button>`).join('')}</div><button type="button" class="star preview-favorite${favorites.has(file.path) ? ' on' : ''}" title="Favorite" aria-label="${favorites.has(file.path) ? 'Remove from favorites' : 'Add to favorites'}" aria-pressed="${favorites.has(file.path)}">${favorites.has(file.path) ? '★' : '☆'}</button></div><div class="audio-controls previewcontrols"><button class="primary" id="${audioFile ? 'preview' : 'previewmidi'}">▶ Preview</button>${audioFile ? '<label class="volumecontrol" title="Preview volume"><span class="vol-label">VOL</span><input id="previewvolume" type="range" min="0" max="1" step="0.01" value="' + (settings.previewVolume ?? .8) + '" aria-label="Preview volume"></label>' : '<span class="midi-control-spacer"></span>'}${audioFile ? `<button type="button" id="temposync" class="tempo-sync" aria-label="Use session tempo for audio preview" title="Preview at session tempo" aria-pressed="${settings.syncSessionTempo}">${METRONOME_ICON}</button>` : ''}<button id="autoplayoption" aria-pressed="${settings.autoplay}">Auto-Play</button><button id="loopoption" aria-pressed="${settings.loop}">Loop</button></div><div class="audio-controls"><button class="primary" id="import">＋ Add to selected track</button><button id="newtrackimport">＋ Add to new track</button><button id="similar">Find similar</button><button id="reveal">Go to Place</button></div></div>`;
+  root.innerHTML = `<div class="previewcard"><div class="previewtop"><div class="eyebrow">${kindOf(file)} · ${esc(basename(currentFolder))}</div>${audioFile ? '<div class="fileinfo"><span title="Sample rate">⌁ <b id="info-rate">—</b></span><span title="Bit depth">▤ <b id="info-bits">—</b></span><span title="Channels">◖◗ <b id="info-channels">—</b></span><span title="Length">◷ <b id="info-length">—</b></span></div>' : ''}</div><div class="assetname" title="${esc(file.name)}">${esc(file.name)}</div><div class="path" title="${esc(file.path)}" ${settings.previewPath ? '' : 'hidden'}>${settings.previewPath ? esc(previewFolderPath(file.path)) : ''}</div>${audioFile ? `<div class="wave-wrap"><canvas class="wave" id="wavecanvas" aria-label="Waveform preview"></canvas><span class="wave-cursor" id="wavecursor" hidden></span></div>` : ''}<div class="file-mark-row"><div class="file-color-row" id="file-colors" role="group" aria-label="File color">${LUNA_PALETTE.map((color) => `<button type="button" class="file-color${fileColors[file.path] === color ? ' selected' : ''}" data-color="${color}" style="--file-swatch:${color}" title="${color}" aria-label="${fileColors[file.path] === color ? 'Clear' : 'Set'} file color ${color}" aria-pressed="${fileColors[file.path] === color}"></button>`).join('')}</div><button type="button" class="star preview-favorite${favorites.has(file.path) ? ' on' : ''}" title="Favorite" aria-label="${favorites.has(file.path) ? 'Remove from favorites' : 'Add to favorites'}" aria-pressed="${favorites.has(file.path)}">${favorites.has(file.path) ? '★' : '☆'}</button></div><div class="audio-controls previewcontrols"><button class="primary" id="${audioFile ? 'preview' : 'previewmidi'}">▶ Preview</button>${audioFile ? '<label class="volumecontrol" title="Preview volume"><span class="vol-label">VOL</span><input id="previewvolume" type="range" min="0" max="1" step="0.01" value="' + (settings.previewVolume ?? .8) + '" aria-label="Preview volume"></label>' : '<span class="midi-control-spacer"></span>'}${audioFile ? `<button type="button" id="temposync" class="tempo-sync" aria-label="Use session tempo for audio preview" title="Preview at session tempo" aria-pressed="${settings.syncSessionTempo}">${METRONOME_ICON}</button>` : ''}<button id="autoplayoption" aria-pressed="${settings.autoplay}">Auto-Play</button><button id="loopoption" aria-pressed="${settings.loop}">Loop</button></div><div class="audio-controls"><div class="file-actions">${importActions}</div><button id="similar">Find similar</button><button id="reveal">Go to Place</button></div></div>`;
   $('simlabel').textContent = '';
   $('similarpane').hidden = !similarPaneOpen;
   if (similarMatches.length) renderSimilarRows($('similarlist'));
@@ -750,22 +856,22 @@ async function renderSound(forcePlay = false): Promise<void> {
       tempoButton.onclick = async () => {
         const wasQueued = previewScheduled;
         if (wasQueued) cancelQueuedPreview();
-        settings.syncSessionTempo = !settings.syncSessionTempo; localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+        settings.syncSessionTempo = !settings.syncSessionTempo; persistSettings();
         tempoButton.setAttribute('aria-pressed', String(settings.syncSessionTempo)); refreshTempoWatch();
         if (bufferLoopActive) { stopBufferLoop(); audio.currentTime = loopOffset; }
         if (settings.syncSessionTempo) { applyCurrentTempo(currentBpm); void getPreviewBpm().then(applyCurrentTempo); if (previewIsPlaying) { audio.loop = settings.loop; await audio.play(); } }
         else { applyCurrentTempo(currentBpm); if (wasQueued) await startPreview(); else if (previewIsPlaying) { if (settings.loop) await startBufferLoop(); else { audio.loop = false; await audio.play(); } } }
       };
       $('loopoption').onclick = () => {
-        settings.loop = !settings.loop; audio.loop = settings.loop; localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); $('loopoption').setAttribute('aria-pressed', String(settings.loop)); void setMidiPreviewLoop(settings.loop);
+        settings.loop = !settings.loop; audio.loop = settings.loop; persistSettings(); $('loopoption').setAttribute('aria-pressed', String(settings.loop)); void setMidiPreviewLoop(settings.loop);
         if (scheduledPreviewSource) scheduledPreviewSource.loop = settings.loop;
         if (!previewIsPlaying) return;
         if (settings.loop && !settings.syncSessionTempo) void startBufferLoop();
         else if (!settings.loop && bufferLoopActive) { stopBufferLoop(); audio.currentTime = loopOffset; audio.loop = false; void audio.play(); }
       };
-      $('previewvolume', HTMLInputElement).oninput = (e) => { const volume = Number((e.target as HTMLInputElement).value); audio.volume = volume; if (loopGain) loopGain.gain.value = volume; settings.previewVolume = volume; localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); };
-      $('previewvolume', HTMLInputElement).onpointerdown = (e) => { if ((e as PointerEvent).altKey) { e.preventDefault(); audio.volume = 1; settings.previewVolume = 1; $('previewvolume', HTMLInputElement).value = '1'; localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); } };
-      $('previewvolume', HTMLInputElement).oncontextmenu = (e) => { e.preventDefault(); const entered = prompt('Preview volume (0–100)', String(Math.round(audio.volume * 100))); if (entered === null) return; const value = Number(entered); if (Number.isFinite(value) && value >= 0 && value <= 100) { audio.volume = value / 100; settings.previewVolume = value / 100; $('previewvolume', HTMLInputElement).value = String(value / 100); localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); } else say('Enter a volume from 0 to 100.', true); };
+      $('previewvolume', HTMLInputElement).oninput = (e) => { const volume = Number((e.target as HTMLInputElement).value); audio.volume = volume; if (loopGain) loopGain.gain.value = volume; settings.previewVolume = volume; persistSettings(); };
+      $('previewvolume', HTMLInputElement).onpointerdown = (e) => { if ((e as PointerEvent).altKey) { e.preventDefault(); audio.volume = 1; settings.previewVolume = 1; $('previewvolume', HTMLInputElement).value = '1'; persistSettings(); } };
+      $('previewvolume', HTMLInputElement).oncontextmenu = (e) => { e.preventDefault(); const entered = prompt('Preview volume (0–100)', String(Math.round(audio.volume * 100))); if (entered === null) return; const value = Number(entered); if (Number.isFinite(value) && value >= 0 && value <= 100) { audio.volume = value / 100; settings.previewVolume = value / 100; $('previewvolume', HTMLInputElement).value = String(value / 100); persistSettings(); } else say('Enter a volume from 0 to 100.', true); };
       audio.onloadedmetadata = () => { const length = document.getElementById('info-length'); if (length) length.textContent = durationText(audio.duration); paintMediaCursor(); if (settings.syncSessionTempo) void getPreviewBpm().then(applyCurrentTempo); };
       audio.ontimeupdate = paintMediaCursor;
       audio.onseeked = paintMediaCursor;
@@ -781,10 +887,13 @@ async function renderSound(forcePlay = false): Promise<void> {
       if ((settings.autoplay || forcePlay) && doubleClickImportPath !== file.path) requestPreviewStart();
     } catch (e) { const message = String((e as Error).message ?? e); $('preview').setAttribute('title', message); $('preview').onclick = () => say(message, true); say(message, true); }
   }
-  document.getElementById('autoplayoption')?.addEventListener('click', () => { settings.autoplay = !settings.autoplay; localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); $('autoplayoption').setAttribute('aria-pressed', String(settings.autoplay)); if (settings.autoplay && kindOf(file) === 'MIDI' && !midiPreviewEnabled) void previewMidiFile(file); });
-  if (kindOf(file) === 'MIDI') document.getElementById('loopoption')?.addEventListener('click', () => { settings.loop = !settings.loop; localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); $('loopoption').setAttribute('aria-pressed', String(settings.loop)); void setMidiPreviewLoop(settings.loop); });
-  $('import').onclick = () => void importSound(file);
-  $('newtrackimport').onclick = () => void importToNewTrack(file);
+  document.getElementById('autoplayoption')?.addEventListener('click', () => { settings.autoplay = !settings.autoplay; persistSettings(); $('autoplayoption').setAttribute('aria-pressed', String(settings.autoplay)); if (settings.autoplay && kindOf(file) === 'MIDI' && !midiPreviewEnabled) void previewMidiFile(file); });
+  if (kindOf(file) === 'MIDI') document.getElementById('loopoption')?.addEventListener('click', () => { settings.loop = !settings.loop; persistSettings(); $('loopoption').setAttribute('aria-pressed', String(settings.loop)); void setMidiPreviewLoop(settings.loop); });
+  if (selectedBatch.length > 1) $('multiimport').onclick = () => openBatchImportDialog(selectedBatch);
+  else {
+    $('import').onclick = () => void importSound(file);
+    $('newtrackimport').onclick = () => void importToNewTrack(file);
+  }
   const midiPreviewButton = document.getElementById('previewmidi');
   if (midiPreviewButton) { midiPreviewButton.onclick = () => void previewMidiFile(file); updateMidiPreviewButton(); }
   $('reveal').onclick = () => { const folder = file.isDirectory ? file.path : file.path.replace(/[\\/][^\\/]+$/, ''); void selectPlace(folder); };
@@ -1456,6 +1565,108 @@ async function importToNewTrack(file: BrowserFile): Promise<void> {
     say(`Created ${format} ${kindOf(file).toLowerCase()} track and imported ${file.name}${tempoFit.note ? ` · ${tempoFit.note}` : ''}.`);
   } catch (e) { say(`Could not create a track for this file: ${String((e as Error).message ?? e)}`, true); }
 }
+type BatchInsertMode = 'sequence' | 'aligned-existing' | 'aligned-new';
+function trackTypeForFile(file: BrowserFile): 'audio' | 'instrument' {
+  return kindOf(file) === 'MIDI' ? 'instrument' : 'audio';
+}
+async function createTrackForFile(file: BrowserFile, after?: Luna.Track): Promise<Luna.Track> {
+  if (!session) throw new Error('Open a LUNA session first.');
+  if (kindOf(file) === 'Audio' && !filterMetadata.has(file.path)) {
+    const url = await luna.gui.serveMediaFile('com.fourdogslong.file_browser', file.path);
+    rememberMetadata(file.path, audioHeaderInfo(await fileBytes(url), file.name));
+  }
+  const format = trackTypeForFile(file) === 'instrument' ? 'stereo' : (filterMetadata.get(file.path)?.channels === 1 ? 'mono' : 'stereo');
+  const [track] = await session.newTrack({ name: file.name.replace(/\.[^.]+$/, ''), trackType: trackTypeForFile(file), stemFormat: format, makeNameUnique: true });
+  if (!track) throw new Error('LUNA did not create a track.');
+  if (after) await session.reorder([track], { after });
+  return track;
+}
+function openBatchImportDialog(batch: BrowserFile[]): void {
+  pendingBatchFiles = batch;
+  const dialog = $('batchimportdialog', HTMLDialogElement);
+  $('batchimporttitle').textContent = `Add ${batch.length} files`;
+  const kinds = new Set(batch.map((file) => kindOf(file)));
+  const sequenceChoice = $('batch-sequence', HTMLInputElement);
+  sequenceChoice.disabled = kinds.size !== 1;
+  sequenceChoice.checked = kinds.size === 1;
+  $('batch-aligned-existing', HTMLInputElement).checked = kinds.size !== 1;
+  dialog.showModal();
+}
+async function insertBatch(filesToAdd: BrowserFile[], mode: BatchInsertMode): Promise<void> {
+  if (!session) { say('Open a LUNA session before adding files.', true); return; }
+  const filesToImport = filesToAdd.filter((file) => !file.isDirectory && (kindOf(file) === 'Audio' || kindOf(file) === 'MIDI'));
+  if (!filesToImport.length) { say('Select audio or MIDI files to add.', true); return; }
+  if (mode === 'sequence' && new Set(filesToImport.map(trackTypeForFile)).size !== 1) {
+    say('A single track can only contain one file type. Choose a lined-up option for mixed audio and MIDI.', true); return;
+  }
+  const confirm = $('confirmbatchimport', HTMLButtonElement);
+  confirm.disabled = true;
+  const dialog = $('batchimportdialog', HTMLDialogElement);
+  let importedCount = 0;
+  const notes: string[] = [];
+  const originalTrack = selectedTrack();
+  const cursorBeforeImport = session.transport.playing.value === true ? undefined : session.transport.tick;
+  let selectionBeforeImport: ReturnType<Luna.Context['snapshot']> | undefined;
+  try {
+    await luna.gui.available();
+    await stopPreviewWhenAdding();
+    selectionBeforeImport = session.context.snapshot();
+    await session.tracks.load();
+    let sequenceTrack = originalTrack;
+    const sequenceType = trackTypeForFile(filesToImport[0]!);
+    if (mode === 'sequence' && (!sequenceTrack || sequenceTrack.trackType.value !== sequenceType)) sequenceTrack = await createTrackForFile(filesToImport[0]!, originalTrack);
+    let sequenceTick: number | undefined;
+    let lastPlacedTrack = originalTrack;
+    let nextTrackIndex = Math.max(0, session.tracks.items.findIndex((track) => track.id === originalTrack?.id));
+    for (const file of filesToImport) {
+      let track: Luna.Track;
+      if (mode === 'sequence') track = sequenceTrack!;
+      else if (mode === 'aligned-new') {
+        track = await createTrackForFile(file, lastPlacedTrack);
+        lastPlacedTrack = track;
+      } else {
+        await session.tracks.load();
+        const tracks = session.tracks.items;
+        const existingIndex = tracks.findIndex((candidate, index) => index >= nextTrackIndex && candidate.trackType.value === trackTypeForFile(file));
+        if (existingIndex >= 0) {
+          track = tracks[existingIndex]!;
+          nextTrackIndex = existingIndex + 1;
+          lastPlacedTrack = track;
+        } else {
+          track = await createTrackForFile(file, lastPlacedTrack);
+          await session.tracks.load();
+          nextTrackIndex = Math.max(0, session.tracks.items.findIndex((candidate) => candidate.id === track.id) + 1);
+          lastPlacedTrack = track;
+        }
+      }
+      if (mode === 'sequence' && sequenceTick !== undefined) await session.selectTimeline({ tracks: [track], startTick: sequenceTick, stopTick: sequenceTick });
+      else await session.selectTimeline({ tracks: [track] });
+      const result = await importFileToTrack(file, track);
+      importedCount++;
+      if (result.note) notes.push(`${file.name}: ${result.note}`);
+      if (mode === 'sequence') {
+        const start = result.clip.start.value, stop = result.clip.stop.value;
+        if (start === undefined || stop === undefined || stop <= start) throw new Error(`LUNA did not report the clip length for ${file.name}.`);
+        if (sequenceTick !== undefined && Math.abs(start - sequenceTick) > 1) throw new Error(`LUNA placed ${file.name} at the wrong timeline position.`);
+        sequenceTick = stop;
+      }
+      else await session.context.restore(selectionBeforeImport);
+    }
+    await session.context.restore(selectionBeforeImport);
+    if (cursorBeforeImport !== undefined) await session.transport.setPlayStart(cursorBeforeImport);
+    dialog.close();
+    selectedPaths.clear();
+    if (selected) selectedPaths.add(selected.path);
+    renderList(); refreshImportActions();
+    say(`Added ${importedCount} ${importedCount === 1 ? 'file' : 'files'} ${mode === 'sequence' ? 'in sequence on one track' : 'lined up across tracks'}.${notes.length ? ` ${notes.join(' · ')}` : ''}`);
+  } catch (error) {
+    if (selectionBeforeImport && session) { try { await session.context.restore(selectionBeforeImport); } catch { /* Keep the original import error. */ } }
+    if (cursorBeforeImport !== undefined && session) { try { await session.transport.setPlayStart(cursorBeforeImport); } catch { /* Keep the original import error. */ } }
+    say(`Added ${importedCount} of ${filesToImport.length} files before the import failed: ${String((error as Error).message ?? error)}`, true);
+  } finally {
+    confirm.disabled = false;
+  }
+}
 async function waitForTrackPlaylist(trackId: string): Promise<Luna.Playlist> {
   if (!session) throw new Error('Open a LUNA session first.');
   await session.playlists.load(); await session.playlists.membersReady();
@@ -1465,36 +1676,33 @@ async function waitForTrackPlaylist(trackId: string): Promise<Luna.Playlist> {
   await lane.clips.load(); await lane.clips.membersReady();
   return lane;
 }
-async function importFileToTrack(file: BrowserFile, track: Luna.Track): Promise<{ note?: string }> {
+async function importFileToTrack(file: BrowserFile, track: Luna.Track): Promise<{ note?: string; clip: Luna.Clip }> {
   if (!session) throw new Error('Open a LUNA session first.');
   const audio = kindOf(file) === 'Audio';
   const bpm = audio && settings.syncSessionTempo ? await audioFileBpm(file).catch(() => undefined) : undefined;
-  let lane: Luna.Playlist | undefined;
-  let priorClipIds = new Set<string>();
-  if (bpm) {
-    lane = await waitForTrackPlaylist(track.id);
-    priorClipIds = new Set(lane.clips.items.map((clip) => clip.id));
-  }
+  const lane = await waitForTrackPlaylist(track.id);
+  const priorClipIds = new Set(lane.clips.items.map((clip) => clip.id));
   await session.importFile(file.path, track.id);
-  if (!audio || !settings.syncSessionTempo) return {};
-  if (!bpm || !lane) return { note: 'no file BPM found; original duration kept' };
   let imported: Luna.Clip | undefined;
-  for (let attempt = 0; attempt < 20 && !imported; attempt++) {
+  for (let attempt = 0; attempt < 24 && !imported; attempt++) {
     await lane.clips.load(); await lane.clips.membersReady();
-    imported = lane.clips.items.find((clip) => !priorClipIds.has(clip.id) && clip.clipType.value === 'audio');
+    imported = lane.clips.items.find((clip) => !priorClipIds.has(clip.id) && clip.clipType.value === (audio ? 'audio' : 'midi'));
     if (!imported) await new Promise<void>((resolve) => setTimeout(resolve, 100));
   }
-  const start = imported?.start.value;
-  const sourceStart = imported?.sourceStart.value, sourceStop = imported?.sourceStop.value;
-  if (!imported || start === undefined || sourceStart === undefined || sourceStop === undefined || sourceStop <= sourceStart) {
-    return { note: `file BPM ${bpm} detected, but LUNA did not expose the imported clip for tempo fitting` };
+  if (!imported) throw new Error(`LUNA did not expose the imported ${kindOf(file).toLowerCase()} clip.`);
+  if (!audio || !settings.syncSessionTempo) return { clip: imported };
+  if (!bpm) return { note: 'no file BPM found; original duration kept', clip: imported };
+  const start = imported.start.value;
+  const sourceStart = imported.sourceStart.value, sourceStop = imported.sourceStop.value;
+  if (start === undefined || sourceStart === undefined || sourceStop === undefined || sourceStop <= sourceStart) {
+    return { note: `file BPM ${bpm} detected, but LUNA did not expose the imported clip for tempo fitting`, clip: imported };
   }
   const beats = (sourceStop - sourceStart) / 1e9 * bpm / 60;
   const stop = start + Math.round(beats * Luna.TICKS_PER_BEAT);
-  if (!Number.isFinite(stop) || stop <= start) return { note: `file BPM ${bpm} detected, but its duration could not be fit` };
+  if (!Number.isFinite(stop) || stop <= start) return { note: `file BPM ${bpm} detected, but its duration could not be fit`, clip: imported };
   await imported.trim(start, stop, { stretch: true });
   const sessionBpm = session.transport.tempo.value;
-  return { note: sessionBpm ? `tempo-fit ${bpm} → ${sessionBpm} BPM` : `tempo-fit from ${bpm} BPM to the session tempo` };
+  return { note: sessionBpm ? `tempo-fit ${bpm} → ${sessionBpm} BPM` : `tempo-fit from ${bpm} BPM to the session tempo`, clip: imported };
 }
 async function previewMidiFile(file: BrowserFile): Promise<void> {
   if (!session) { say('Open a LUNA session before previewing MIDI.', true); return; }
@@ -1623,6 +1831,7 @@ async function bindSession(): Promise<void> {
 async function connect(): Promise<void> {
   try {
     luna = await Luna.connect();
+    await loadSettings();
     const shortcut = Luna.bindShortcuts(luna);
     if (!shortcut.installed && !spaceShortcutInstalled) {
       spaceShortcutInstalled = true;
@@ -1661,6 +1870,13 @@ async function connect(): Promise<void> {
   } catch (e) { say(`Cannot connect to LUNA: ${String((e as Error).message ?? e)}`, true); }
 }
 $('addfolder').onclick = () => void addFolder();
+$('closebatchimport').onclick = () => $('batchimportdialog', HTMLDialogElement).close();
+$('cancelbatchimport').onclick = () => $('batchimportdialog', HTMLDialogElement).close();
+$('confirmbatchimport').onclick = () => {
+  const choice = document.querySelector<HTMLInputElement>('input[name="batchmode"]:checked');
+  if (!choice) { say('Choose where to place the selected files.', true); return; }
+  void insertBatch(pendingBatchFiles, choice.value as BatchInsertMode);
+};
 $('list').addEventListener('scroll', () => { if (!listScrollFrame) listScrollFrame = requestAnimationFrame(() => { listScrollFrame = 0; renderListWindow(); }); });
 $('search').addEventListener('input', refreshAudioMetadataIndex);
 $('sort').addEventListener('change', () => renderList());
@@ -1735,12 +1951,10 @@ function setView(next: string): void {
 $('refresh').onclick = () => { if (currentFolder) void loadFolder(currentFolder); };
 $('settings').onclick = () => $('settingsdialog', HTMLDialogElement).showModal();
 $('closesettings').onclick = () => $('settingsdialog', HTMLDialogElement).close();
-$('panelbackground', HTMLSelectElement).value = settings.background;
-document.documentElement.dataset.background = settings.background;
 $('panelbackground', HTMLSelectElement).addEventListener('change', () => {
   settings.background = $('panelbackground', HTMLSelectElement).value;
   document.documentElement.dataset.background = settings.background;
-  localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+  persistSettings();
 });
 $('help').onclick = () => $('helpdialog', HTMLDialogElement).showModal();
 $('closehelp').onclick = () => $('helpdialog', HTMLDialogElement).close();
@@ -1750,7 +1964,7 @@ function renderAccentPalette(): void {
     const button = document.createElement('button'); button.type = 'button'; button.title = color; button.setAttribute('aria-label', `Accent ${color}`); button.style.setProperty('--swatch', color); button.setAttribute('aria-pressed', String(settings.accent === color));
     button.onclick = () => {
       settings.accent = color;
-      localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+      persistSettings();
       document.documentElement.style.setProperty('--active', color);
       renderAccentPalette(); renderFolders();
     };
@@ -1771,7 +1985,7 @@ function saveSettings(): void {
     doubleClickImport: $('doubleclickimport', HTMLInputElement).checked,
     similarCurrentFolderOnly: $('similarcurrent', HTMLInputElement).checked,
   };
-  localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+  persistSettings();
   document.documentElement.style.setProperty('--active', settings.accent);
   document.documentElement.style.setProperty('--interface-zoom', String(settings.interfaceZoom));
   $('interfacezoomvalue').textContent = `${Math.round(settings.interfaceZoom * 100)}%`;
@@ -1806,30 +2020,35 @@ async function applyFolderFilters(): Promise<void> {
   } catch (error) { say(`Could not apply folder filters: ${String((error as Error).message ?? error)}`, true); }
 }
 $('applyfilters').onclick = () => { void applyFolderFilters(); };
-$('previewpath', HTMLInputElement).checked = settings.previewPath;
-$('singleexpand', HTMLInputElement).checked = settings.singleExpand;
-$('recursive', HTMLInputElement).checked = settings.includeSubfolders;
-$('stoppreviewonadd', HTMLInputElement).checked = settings.stopPreviewOnAdd;
-$('doubleclickimport', HTMLInputElement).checked = settings.doubleClickImport;
-$('similarcurrent', HTMLInputElement).checked = settings.similarCurrentFolderOnly;
-$('ignoretypes', HTMLInputElement).value = settings.ignoreTypes;
-$('ignorefolders', HTMLInputElement).value = settings.ignoreFolders;
-$('showempty', HTMLInputElement).checked = settings.showEmpty;
-document.documentElement.style.setProperty('--active', settings.accent);
-document.documentElement.style.setProperty('--interface-zoom', String(settings.interfaceZoom));
- $('interfacezoom', HTMLInputElement).value = String(settings.interfaceZoom);
- $('interfacezoomvalue').textContent = `${Math.round(settings.interfaceZoom * 100)}%`;
-renderAccentPalette();
-if (settings.placesSize) document.documentElement.style.setProperty('--places-size', `${settings.placesSize}px`);
-if (settings.previewSize) document.documentElement.style.setProperty('--preview-size', `${settings.previewSize}px`);
+function applySettingsToControls(): void {
+  $('panelbackground', HTMLSelectElement).value = settings.background;
+  document.documentElement.dataset.background = settings.background;
+  $('previewpath', HTMLInputElement).checked = settings.previewPath;
+  $('singleexpand', HTMLInputElement).checked = settings.singleExpand;
+  $('recursive', HTMLInputElement).checked = settings.includeSubfolders;
+  $('stoppreviewonadd', HTMLInputElement).checked = settings.stopPreviewOnAdd;
+  $('doubleclickimport', HTMLInputElement).checked = settings.doubleClickImport;
+  $('similarcurrent', HTMLInputElement).checked = settings.similarCurrentFolderOnly;
+  $('ignoretypes', HTMLInputElement).value = settings.ignoreTypes;
+  $('ignorefolders', HTMLInputElement).value = settings.ignoreFolders;
+  $('showempty', HTMLInputElement).checked = settings.showEmpty;
+  document.documentElement.style.setProperty('--active', settings.accent);
+  document.documentElement.style.setProperty('--interface-zoom', String(settings.interfaceZoom));
+  $('interfacezoom', HTMLInputElement).value = String(settings.interfaceZoom);
+  $('interfacezoomvalue').textContent = `${Math.round(settings.interfaceZoom * 100)}%`;
+  renderAccentPalette();
+  if (settings.placesSize) document.documentElement.style.setProperty('--places-size', `${settings.placesSize}px`);
+  if (settings.previewSize) document.documentElement.style.setProperty('--preview-size', `${settings.previewSize}px`);
+}
+applySettingsToControls();
 for (const id of ['previewpath','ignoretypes','ignorefolders','showempty','singleexpand','similarcurrent','stoppreviewonadd','doubleclickimport']) $(id).addEventListener('input', saveSettings);
 $('interfacezoom').addEventListener('input', () => {
   settings.interfaceZoom = Number($('interfacezoom', HTMLInputElement).value);
-  localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+  persistSettings();
   document.documentElement.style.setProperty('--interface-zoom', String(settings.interfaceZoom));
   $('interfacezoomvalue').textContent = `${Math.round(settings.interfaceZoom * 100)}%`;
 });
-$('recursive').addEventListener('change', async () => { settings.includeSubfolders = $('recursive', HTMLInputElement).checked; localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); if (settings.includeSubfolders && currentFolder) { try { await ensureTreeScan(currentFolder); } catch (e) { say(`Could not search subfolders: ${String((e as Error).message ?? e)}`, true); } } renderList(); });
+$('recursive').addEventListener('change', async () => { settings.includeSubfolders = $('recursive', HTMLInputElement).checked; persistSettings(); if (settings.includeSubfolders && currentFolder) { try { await ensureTreeScan(currentFolder); } catch (e) { say(`Could not search subfolders: ${String((e as Error).message ?? e)}`, true); } } renderList(); });
 $('foldersearch').addEventListener('input', () => {
   const query = $('foldersearch', HTMLInputElement).value.trim();
   renderFolders();
@@ -1934,7 +2153,7 @@ function installPaneResizer(id: string, pane: HTMLElement, setting: 'placesSize'
       settings[setting] = size;
       document.documentElement.style.setProperty(setting === 'placesSize' ? '--places-size' : '--preview-size', `${size}px`);
     };
-    const finish = () => { handle.removeEventListener('pointermove', move); handle.removeEventListener('pointerup', finish); handle.removeEventListener('pointercancel', finish); localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); };
+    const finish = () => { handle.removeEventListener('pointermove', move); handle.removeEventListener('pointerup', finish); handle.removeEventListener('pointercancel', finish); persistSettings(); };
     handle.addEventListener('pointermove', move); handle.addEventListener('pointerup', finish); handle.addEventListener('pointercancel', finish);
   });
 }

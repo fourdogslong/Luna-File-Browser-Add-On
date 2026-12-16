@@ -42,7 +42,7 @@ Mark a sound with the favorite star or one of the color swatches in its preview.
 
 ## Install
 
-Download `File-Browser-1.0.69.lunaaddon` from the [Releases](https://github.com/fourdogslong/Luna-File-Browser-Add-On/releases) page and open it to install in LUNA.
+Download `File-Browser-1.0.71.lunaaddon` from the [Releases](https://github.com/fourdogslong/Luna-File-Browser-Add-On/releases) page and open it to install in LUNA.
 
 ## Build from source
 
